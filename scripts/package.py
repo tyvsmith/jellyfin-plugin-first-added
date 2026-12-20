@@ -9,7 +9,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--repository", default="idontwantfame/jellyfin-plugin-first-added")
+parser.add_argument("--repository", default="tyvsmith/jellyfin-plugin-first-added")
 repository = parser.parse_args().repository
 if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
     raise SystemExit("Repository must be owner/name.")
@@ -43,10 +43,10 @@ metadata = {
     "name": "First Added",
     "overview": "Preserve original date-added timestamps",
     "owner": repository.split("/")[0],
-    "targetAbi": "12.0.0.0",
+    "targetAbi": "12.4.0.0",
     "version": version,
-    "changelog": "Consume completed manual edit captures, fail closed when the primary ledger is missing, and show pending writes in Preview.",
-    "timestamp": "2026-12-02T00:00:00Z",
+    "changelog": "Preserve existing copies, retry event writes and update series dates.",
+    "timestamp": "2026-12-20T00:00:00Z",
 }
 (output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 entry = {key: metadata[key] for key in ("version", "changelog", "targetAbi", "timestamp")}

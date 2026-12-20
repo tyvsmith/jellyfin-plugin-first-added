@@ -4,11 +4,10 @@
 
 Preserve the original date a movie or episode entered your library when a quality upgrade replaces its file. A genuinely new title keeps its current date. No Sonarr or Radarr connection or credentials are needed.
 
-This is a community fork of [First Added by idontwantfame](https://github.com/idontwantfame/jellyfin-plugin-first-added), combining upstream PRs [#1](https://github.com/idontwantfame/jellyfin-plugin-first-added/pull/1), [#2](https://github.com/idontwantfame/jellyfin-plugin-first-added/pull/2) and [#3](https://github.com/idontwantfame/jellyfin-plugin-first-added/pull/3). It retains the original plugin GUID and license.
+Based on [the elmakus fixes](https://github.com/elmakus/jellyfin-plugin-first-added/commit/957453472974889463ff0fce9a92cd76eb70909e) to [First Added](https://github.com/idontwantfame/jellyfin-plugin-first-added). This fork shares the original GUID. Install only one copy.
 
-Version **0.1.1.2**, targeting **Jellyfin 12 / .NET 10**. Built against Jellyfin 12.0.0 APIs. Automated tests cover matching, ranges, Preview, manual edits, locks, durable journals, rollback and events. An isolated Jellyfin 12.4.0 test verified upgrading from 0.1.1.0 with the existing ledger and settings, distinct shared-IMDb episodes, exact combined ranges, repository writes and rollback.
+Version **0.2.0.0** targets Jellyfin 12.4 and .NET 10. Back up the settings and ledger before upgrading.
 
-Install published fork releases from [Releases](https://github.com/elmakus/jellyfin-plugin-first-added/releases) or add the catalogue URL `https://raw.githubusercontent.com/elmakus/jellyfin-plugin-first-added/main/manifest.json` in Dashboard → Plugins → Repositories. Back up the ledger and settings before replacing the installed plugin. Do not initialize again just to upgrade.
 
 ## Setup
 
@@ -18,7 +17,7 @@ Install published fork releases from [Releases](https://github.com/elmakus/jelly
 4. Initialize selected libraries. This records their **current Jellyfin dates** without changing media metadata.
 5. Enable preservation and save. Preview shows the current comparison for the saved libraries and item types, including skipped items with their reason; Preserve dates now runs a reconciliation immediately.
 
-Library events handle subsequent imports and updates. An hourly scheduled task catches missed updates. Newly selected libraries or item types require initialization. Settings changes take effect after saving; action buttons use the saved selection.
+Library events handle subsequent imports and updates. There is no default schedule. Remove any previous hourly trigger on upgrade. Use Preserve dates now after missed events or exhausted retries. The plugin retries pending writes on startup and updates the affected series after episode corrections. Newly selected libraries or item types require initialization. Settings changes take effect after saving; action buttons use the saved selection.
 
 ## Matching and dates
 
@@ -26,11 +25,11 @@ Movies use TMDb, TVDb or IMDb IDs. Single episodes use their own provider IDs an
 
 Preview reports skipped items in the saved library and item-type selection with the reason, such as a missing path, missing or invalid episode numbering, an invalid episode range, a combined range without a series identity, missing provider identity, an insufficient episode IMDb identity or a conflicting identity. Virtual placeholders are excluded by the item query and are not enumerated.
 
-The ledger groups the same identity across selected libraries and versions. Initializing multiple existing versions of a confirmed identity records their earliest current date. Later initialization preserves existing recorded baselines. Records survive deletions, so reacquiring a title with a confirmed identity still uses its recorded date. Different cuts sharing the same provider identity share a baseline.
+The ledger groups the same identity across selected libraries and versions. Initializing multiple existing versions of a confirmed identity records their earliest current date. Existing copies retain their distinct dates during routine refreshes. Later initialization preserves existing recorded baselines. Records survive deletions, so reacquiring a title with a confirmed identity still uses its recorded date. Different cuts sharing the same provider identity share a baseline.
 
-Live manual edits to Date added become the baseline by default. Other metadata edits that leave the date unchanged do not change the baseline. Disable that setting to enforce stored dates instead. Fully locked metadata items are always protected. Offline edits made while the plugin is stopped cannot be distinguished from refreshes.
+Live manual edits to Date added become the baseline by default. Other metadata edits that leave the date unchanged do not change the baseline. Disable that setting to enforce stored dates instead. Locked movies and episodes keep their dates. As in Jellyfin, a series lock still allows its derived last-media date to update. Offline edits made while the plugin is stopped cannot be distinguished from refreshes.
 
-Only the movie or episode's `DateCreated` metadata is updated through Jellyfin's repository API. Titles, watched state, source files and filesystem timestamps are untouched. Jellyfin's standard latest-items query sorts movies/episodes by this field before grouping them ([Jellyfin source](https://github.com/jellyfin/jellyfin/blob/master/Emby.Server.Implementations/Library/UserViewManager.cs)). Clients using other sort fields or caching may behave differently; event-based repair can briefly expose a replacement before it is processed. Series/season creation dates are not rewritten.
+The plugin updates movie and episode `DateCreated` and series `DateLastMediaAdded` through Jellyfin's repository API. Titles, watched state, source files and filesystem timestamps are untouched. Jellyfin's standard latest-items query sorts movies/episodes by this field before grouping them ([Jellyfin source](https://github.com/jellyfin/jellyfin/blob/master/Emby.Server.Implementations/Library/UserViewManager.cs)). Clients using other sort fields or caching may behave differently; event-based repair can briefly expose a replacement before it is processed. Series and season creation dates stay intact. NFO files keep their own dates, so an NFO refresh can trigger another correction. If the plugin is disabled, the NFO date can win.
 
 **Already lost dates cannot be inferred from a replacement file.** Initialize before future upgrades; this version does not import historic Sonarr/Radarr acquisition dates.
 
@@ -54,7 +53,7 @@ Prerequisite: .NET 10 SDK. No additional testing framework is required.
 dotnet build Jellyfin.Plugin.FirstAdded.Tests -c Release --warnaserror
 dotnet run --project Jellyfin.Plugin.FirstAdded.Tests -c Release --no-build
 python3 -m unittest discover -s tests
-python3 scripts/package.py --repository elmakus/jellyfin-plugin-first-added
+python3 scripts/package.py --repository tyvsmith/jellyfin-plugin-first-added
 ```
 
 The ZIP, SHA-256/MD5 checksums, release metadata and catalogue entry are written to `dist/`. Only the plugin DLL and license are included in the ZIP; debug symbols and machine-specific build outputs are excluded. Source paths are mapped to a neutral path when compiling. The build workflow runs safety tests and uploads the package as an artifact. Pushing a four-part version tag such as `v0.1.1.0` runs the release workflow, which repeats those checks and publishes the ZIP, checksums and catalogue metadata to GitHub Releases using the annotated tag as release notes.

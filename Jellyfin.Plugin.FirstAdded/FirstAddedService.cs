@@ -1,3 +1,4 @@
+using SortOrder = Jellyfin.Database.Implementations.Enums.SortOrder;
 using System.Collections.Concurrent;
 using System.Text.Json.Serialization;
 using Jellyfin.Data.Enums;
@@ -132,6 +133,56 @@ public sealed class FirstAddedService
             && current.Keys.SequenceEqual(identity.Keys, StringComparer.Ordinal);
     }
 
+    // Existing versions can have distinct dates. Only a changed or new copy needs restoration.
+    private bool Kept(BaseItem item, AddedRecord record) =>
+        Date(item) == record.FirstAddedUtc ||
+        (State.Observations.TryGetValue(Id(item), out var prior) &&
+         !prior.FollowBaseline && prior.RecordId == record.Id && prior.LastDateUtc == Date(item));
+
+    private void MarkSeries(BaseItem item)
+    {
+        if (item is Episode episode && episode.SeriesId != Guid.Empty)
+            State.PendingSeries.Add(episode.SeriesId);
+    }
+
+    internal Task<Guid[]> PendingWritesAsync(CancellationToken ct) => Exclusive(() =>
+        Task.FromResult(State.Writes.Values.Where(w => w.PendingWrite && !w.PendingRollback)
+            .Select(w => Guid.Parse(w.ItemId)).ToArray()), ct);
+
+    internal Task FlushSeriesAsync(CancellationToken ct) => Exclusive(async () =>
+    {
+        if (_configuration().Enabled && _configuration().IncludeEpisodes)
+            await UpdateSeriesAsync(ct).ConfigureAwait(false);
+        return true;
+    }, ct);
+
+    private async Task UpdateSeriesAsync(CancellationToken ct)
+    {
+        if (State.PendingSeries.Count == 0) return;
+        foreach (var id in State.PendingSeries.ToArray())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_library.GetItemById(id) is Series series)
+            {
+                var newest = _library.GetItemList(new InternalItemsQuery
+                {
+                    AncestorIds = new[] { id }, Recursive = true, IsFolder = false,
+                    IsVirtualItem = false, Limit = 1,
+                    OrderBy = new[] { (ItemSortBy.DateCreated, SortOrder.Descending) }
+                }).FirstOrDefault();
+                if (newest is not null && series.DateLastMediaAdded != newest.DateCreated)
+                {
+                    var previous = series.DateLastMediaAdded;
+                    series.DateLastMediaAdded = newest.DateCreated;
+                    try { await series.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, ct).ConfigureAwait(false); }
+                    catch { series.DateLastMediaAdded = previous; throw; }
+                }
+            }
+            State.PendingSeries.Remove(id);
+        }
+        _store.Save(State);
+    }
+
     public Task<object> StatusAsync(CancellationToken ct) => Exclusive<object>(() => Task.FromResult<object>(new
     {
         Libraries = _library.GetVirtualFolders().Select(f => new { Id = f.ItemId, f.Name }).ToList(),
@@ -163,7 +214,7 @@ public sealed class FirstAddedService
                 : !initialized ? "Initialize first" : !_configuration().Enabled ? "Disabled"
                 : State.Writes.TryGetValue(Id(item), out var write) && write.PendingRollback ? "Rollback pending"
                 : write?.PendingWrite == true ? "Write pending"
-                : record is null ? "Record new title" : Date(item) == record.FirstAddedUtc ? "Keep" : "Restore";
+                : record is null ? "Record new title" : Kept(item, record) ? "Keep" : "Restore";
             rows.Add(new(Id(item), item.Name, Date(item), record?.FirstAddedUtc, action, conflictReason));
         }
         return Task.FromResult(rows);
@@ -187,7 +238,7 @@ public sealed class FirstAddedService
                 AddKeys(record, identity);
                 if (created.Contains(record.Id) && Date(item) < record.FirstAddedUtc) record.FirstAddedUtc = Date(item);
             }
-            State.Observations[Id(item)] = new() { RecordId = record.Id, LastDateUtc = Date(item) };
+            State.Observations.TryAdd(Id(item), new() { RecordId = record.Id, LastDateUtc = Date(item) });
         }
         foreach (var library in _configuration().LibraryIds)
         {
@@ -209,6 +260,7 @@ public sealed class FirstAddedService
             var result = await Process(item, ItemUpdateType.None, null, ct).ConfigureAwait(false);
             if (result == "Recorded") recorded++; else if (result == "Restored") restored++; else skipped++;
         }
+        await UpdateSeriesAsync(ct).ConfigureAwait(false);
         return new RunResult(recorded, restored, skipped);
     }, ct);
 
@@ -244,7 +296,7 @@ public sealed class FirstAddedService
         if (backup?.PendingRollback == true) return "Rollback pending";
         if (_configuration().RespectManualDateEdits && reason.HasFlag(ItemUpdateType.MetadataEdit)
             && State.Observations.TryGetValue(id, out var observed) && observed.LastDateUtc != date
-            && (backup is null || date != backup.AppliedDateUtc))
+            && (backup?.PendingWrite != true || (date != backup.AppliedDateUtc && date != backup.PreviousDateUtc)))
         {
             record.FirstAddedUtc = date;
             if (backup is not null)
@@ -252,22 +304,24 @@ public sealed class FirstAddedService
                 backup.ManualOverride = true;
                 backup.PendingWrite = false;
             }
-            State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = date };
+            State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = date, FollowBaseline = true };
             AddKeys(record, identity);
+            MarkSeries(item);
             _store.Save(State);
             return Complete("Manual date retained");
         }
-        var learnedKeys = identity.Keys.Any(k => !record.Keys.Contains(k, StringComparer.Ordinal));
+        var changed = identity.Keys.Any(k => !record.Keys.Contains(k, StringComparer.Ordinal));
         AddKeys(record, identity);
-        if (date == record.FirstAddedUtc && backup?.PendingWrite != true)
+        if (Kept(item, record) && backup?.PendingWrite != true)
         {
             // Persist newly learned provider aliases, even when no date needs changing.
-            if (learnedKeys || !State.Observations.TryGetValue(id, out var existing)
+            if (!State.Observations.TryGetValue(id, out var existing)
                 || existing.RecordId != record.Id || existing.LastDateUtc != date)
             {
-                State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = date };
-                _store.Save(State);
+                State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = date, FollowBaseline = true };
+                changed = true;
             }
+            if (changed) _store.Save(State);
             return Complete("Keep");
         }
         if (backup is null || backup.ManualOverride)
@@ -280,9 +334,15 @@ public sealed class FirstAddedService
         _store.Save(State); // Durable recovery journal BEFORE touching Jellyfin.
         if (!StillMatches(item, identity, date)) return "Changed during write";
         item.DateCreated = record.FirstAddedUtc;
-        await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+        try { await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, ct).ConfigureAwait(false); }
+        catch
+        {
+            if (Date(item) == backup.AppliedDateUtc) item.DateCreated = date;
+            throw;
+        }
+        MarkSeries(item);
         backup.PendingWrite = false;
-        State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = backup.AppliedDateUtc };
+        State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = backup.AppliedDateUtc, FollowBaseline = true };
         _store.Save(State);
         return Complete("Restored");
     }
@@ -309,12 +369,14 @@ public sealed class FirstAddedService
             _store.Save(State);
             if (!StillMatches(item, identity, date)) { skipped++; continue; }
             item.DateCreated = backup.OriginalDateUtc;
-            await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+            await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, ct).ConfigureAwait(false);
+            MarkSeries(item);
             State.Writes.Remove(id);
             State.Observations[id] = new() { RecordId = backup.RecordId, LastDateUtc = backup.OriginalDateUtc };
             _store.Save(State);
             restored++;
         }
+        await UpdateSeriesAsync(ct).ConfigureAwait(false);
         return new RunResult(0, restored, skipped);
     }, ct);
 }

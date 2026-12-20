@@ -11,7 +11,7 @@ public sealed class PreserveDatesTask : IScheduledTask
     public string Category => "First Added";
     public IEnumerable<TaskTriggerInfo> GetDefaultTriggers()
     {
-        yield return new() { Type = TaskTriggerInfoType.IntervalTrigger, IntervalTicks = TimeSpan.FromHours(1).Ticks };
+        yield break;
     }
     public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {

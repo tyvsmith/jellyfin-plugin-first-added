@@ -10,6 +10,8 @@ public sealed class ItemObservation
 {
     public string RecordId { get; set; } = string.Empty;
     public DateTime LastDateUtc { get; set; }
+    // Default to preserving observed dates when loading older ledgers.
+    public bool FollowBaseline { get; set; }
 }
 public sealed class DateWrite
 {
@@ -25,6 +27,7 @@ public sealed class DateWrite
 public sealed class LedgerState
 {
     public int Version { get; set; } = 1;
+    public HashSet<Guid> PendingSeries { get; set; } = new();
     public HashSet<string> InitializedScopes { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, AddedRecord> Records { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, ItemObservation> Observations { get; set; } = new(StringComparer.Ordinal);

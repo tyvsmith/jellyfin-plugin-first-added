@@ -38,6 +38,7 @@ public static class IdentityBuilder
         // A combined file's own provider IDs can describe only its first episode, so ranges
         // identify themselves by series, season and range instead of aliasing one episode.
         if (!combined) AddProviderKeys(keys, "episode", item);
+        if (episode.SeriesId == Guid.Empty) { reason = "Waiting for parent series"; return null; }
         if (library.GetItemById(episode.SeriesId) is Series series)
         {
             var seriesKeys = new List<string>();

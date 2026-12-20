@@ -50,7 +50,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(catalogue[0]["guid"], "c7d4af3e-1b9d-4f06-b0c8-cce9bc55ac91")
         entry = catalogue[0]["versions"][0]
         self.assertEqual(entry["checksum"], hashlib.md5(payload).hexdigest())
-        self.assertEqual(entry["targetAbi"], "12.0.0.0")
+        self.assertEqual(entry["targetAbi"], "12.4.0.0")
         self.assertEqual(entry["version"], version)
         self.assertEqual(entry["sourceUrl"], f"https://github.com/example/plugin/releases/download/v{version}/" + archive.name)
 

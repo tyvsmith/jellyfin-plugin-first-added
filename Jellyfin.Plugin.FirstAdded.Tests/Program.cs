@@ -75,10 +75,14 @@ tests.Add(("Episodes match series and numbering, including specials", async () =
     await f.Service.InitializeAsync(default); f.Items.Remove(first); f.Items.Remove(special);
     var upgrade = f.Episode(series, 1, 1, recent); var upgradedSpecial = f.Episode(series, 0, 1, recent);
     var next = f.Episode(series, 1, 2, recent); var anotherSeries = f.Series("202");
+    series.IsLocked = true; // Jellyfin still derives the last media date for locked series.
     var unrelated = f.Episode(anotherSeries, 1, 1, recent);
     await f.Service.ReconcileAsync(default);
     Check(upgrade.DateCreated == old && upgradedSpecial.DateCreated == old, "Episode and special upgrades must retain dates");
     Check(next.DateCreated == recent && unrelated.DateCreated == recent, "New episodes and other series must stay new");
+    Check(series.DateLastMediaAdded == recent, "A new episode must keep the series recent");
+    f.Items.Remove(next); upgrade.DateCreated = recent; await f.Service.ReconcileAsync(default);
+    Check(series.DateLastMediaAdded == old, "An upgrade alone must not promote a series");
 }
 ));
 tests.Add(("Combined episodes match only the same series, season and range", async () =>
@@ -292,6 +296,11 @@ tests.Add(("Duplicate versions seed the earliest current date only once", async 
     using var f = new Fixture(); var later = f.Movie("501", recent); f.Movie("501", old);
     await f.Service.InitializeAsync(default);
     Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old && later.Writes == 0, "Initialization must choose earliest existing version without writes");
+    await f.Event(later, ItemUpdateType.MetadataImport); await f.Service.ReconcileAsync(default);
+    Check(later.DateCreated == recent && later.Writes == 0, "Routine refresh must preserve an existing copy");
+    later.SetProviderId(MetadataProvider.Imdb, "tt0000501");
+    await f.Event(later); await f.Event(later);
+    Check(later.Writes == 0 && later.DateCreated == recent, "Learning an alias must preserve a distinct original date");
     later.DateCreated = old.AddYears(-1); await f.Service.InitializeAsync(default);
     Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old, "Repeated initialization must not rewrite stored history");
 }
@@ -314,6 +323,9 @@ tests.Add(("Manual date edits become the baseline; unrelated metadata edits do n
     var manual = old.AddDays(5); movie.DateCreated = manual;
     Check(await f.Event(movie, ItemUpdateType.MetadataEdit) == "Manual date retained", "Manual date must be preserved");
     Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == manual, "Manual date must become future baseline");
+    movie.DateCreated = old; await f.Event(movie, ItemUpdateType.MetadataEdit);
+    Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old, "Returning to the applied date must count as an edit");
+    movie.DateCreated = manual; await f.Event(movie, ItemUpdateType.MetadataEdit);
     await f.Event(movie, ItemUpdateType.MetadataEdit); Check(movie.DateCreated == manual, "Unchanged date with metadata edit must remain stable");
     movie.DateCreated = recent; await f.Event(movie); Check(movie.DateCreated == manual, "Next upgrade must use manual baseline");
     await f.Service.RollbackAsync(default);
@@ -356,7 +368,7 @@ tests.Add(("Repository failure and restart keep a durable retryable journal", as
     movie.FailNextWrite = true; await Throws<IOException>(() => f.Event(movie));
     Check(f.Store.Load().Writes.Single().Value.PendingWrite, "Failed write must retain journal");
     f.Restart(); await f.Event(movie, ItemUpdateType.MetadataEdit);
-    Check(movie.Writes == 1 && movie.DateCreated == old && !f.Store.Load().Writes.Single().Value.PendingWrite, "Retry must commit even if in-memory date already equals target");
+    Check(movie.Writes == 1 && movie.DateCreated == old && !f.Store.Load().Writes.Single().Value.PendingWrite, "Retry must commit the pending write after reverting the failed change");
 }
 ));
 tests.Add(("Manual edits supersede an interrupted write", async () =>
@@ -435,6 +447,8 @@ tests.Add(("Real store uses private permissions, atomic saves and a previous bac
 tests.Add(("Hosted events route changes and unsubscribe at shutdown", async () =>
 {
     using var f = new Fixture(); var movie = f.Movie("1101", old); await f.Service.InitializeAsync(default);
+    Check(!new PreserveDatesTask(f.Service).GetDefaultTriggers().Any(), "No periodic sweeps");
+    movie.FailNextWrite = true;
     using var host = new LibraryEvents(f.Library, f.Service, NullLogger<LibraryEvents>.Instance);
     await host.StartAsync(default); Check(f.Updated is not null && f.Added is not null, "Host must subscribe to both events");
     movie.DateCreated = recent; f.Updated!(f.Library, new() { Item = movie, UpdateReason = ItemUpdateType.MetadataImport });
@@ -979,6 +993,9 @@ public sealed class Fixture : IDisposable
             {
                 case "GetItemList":
                     var query = (InternalItemsQuery)a![0]!;
+                    if (query.AncestorIds is { Length: > 0 })
+                        return Items.OfType<Episode>().Where(e => query.AncestorIds.Contains(e.SeriesId) && !e.IsVirtualItem)
+                            .OrderByDescending(e => e.DateCreated).Cast<BaseItem>().ToList();
                     return Items.Where(i => i is MediaBrowser.Controller.Entities.Movies.Movie or MediaBrowser.Controller.Entities.TV.Episode)
                         .Where(i => query.IsVirtualItem is not { } virtualItem || i.IsVirtualItem == virtualItem).ToList();
                 case "GetItemById": return Items.FirstOrDefault(i => i.Id == (Guid)a![0]!);
@@ -1004,7 +1021,7 @@ public sealed class Fixture : IDisposable
     }
     public Series Series(string provider)
     {
-        var item = new Series { Id = Guid.NewGuid(), Name = "Example series" };
+        var item = new TestSeries { Id = Guid.NewGuid(), Name = "Example series" };
         item.SetProviderId(MetadataProvider.Tvdb, provider); Items.Add(item); return item;
     }
     public TestEpisode Episode(Series series, int season, int number, DateTime date)
@@ -1053,4 +1070,8 @@ public sealed class TestEpisode : Episode
     public int Writes { get; private set; }
     public override Task UpdateToRepositoryAsync(ItemUpdateType reason, CancellationToken ct)
     { ct.ThrowIfCancellationRequested(); Writes++; return Task.CompletedTask; }
+}
+public sealed class TestSeries : Series
+{
+    public override Task UpdateToRepositoryAsync(ItemUpdateType reason, CancellationToken ct) => Task.CompletedTask;
 }
