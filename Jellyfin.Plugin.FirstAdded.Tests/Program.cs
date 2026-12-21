@@ -317,6 +317,10 @@ tests.Add(("Manual date edits become the baseline; unrelated metadata edits do n
     var manual = old.AddDays(5); movie.DateCreated = manual;
     Check(await f.Event(movie, ItemUpdateType.MetadataEdit) == "Manual date retained", "Manual date must be preserved");
     Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == manual, "Manual date must become future baseline");
+    movie.DateCreated = old; await f.Event(movie, ItemUpdateType.MetadataEdit);
+    Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old, "Editing back to the applied date must update the baseline");
+    movie.DateCreated = manual; await f.Event(movie, ItemUpdateType.MetadataEdit);
+    Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == manual, "Further edits must still update the baseline");
     await f.Event(movie, ItemUpdateType.MetadataEdit); Check(movie.DateCreated == manual, "Unchanged date with metadata edit must remain stable");
     movie.DateCreated = recent; await f.Event(movie); Check(movie.DateCreated == manual, "Next upgrade must use manual baseline");
     await f.Service.RollbackAsync(default);

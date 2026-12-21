@@ -494,7 +494,7 @@ public sealed class FirstAddedService
         }
         if (_configuration().RespectManualDateEdits && reason.HasFlag(ItemUpdateType.MetadataEdit)
             && State.Observations.TryGetValue(id, out var observed) && observed.LastDateUtc != date
-            && (backup is null || date != backup.AppliedDateUtc))
+            && (backup is null || backup.ManualOverride || date != backup.AppliedDateUtc))
         {
             record.FirstAddedUtc = date;
             if (backup is not null)
