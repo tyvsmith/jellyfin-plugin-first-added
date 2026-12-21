@@ -41,6 +41,7 @@ public sealed class DateWrite
 public sealed class LedgerState
 {
     public int Version { get; set; } = 1;
+    public HashSet<Guid> PendingSeries { get; set; } = new();
     public HashSet<string> InitializedScopes { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, AddedRecord> Records { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, ItemObservation> Observations { get; set; } = new(StringComparer.Ordinal);

@@ -1,3 +1,4 @@
+using Jellyfin.Data.Enums;
 using System.Reflection;
 using System.Security.Cryptography;
 using Microsoft.AspNetCore.Http;
@@ -78,10 +79,25 @@ tests.Add(("Episodes match series and numbering, including specials", async () =
     await f.Service.InitializeAsync(default); f.Items.Remove(first); f.Items.Remove(special);
     var upgrade = f.Episode(series, 1, 1, recent); var upgradedSpecial = f.Episode(series, 0, 1, recent);
     var next = f.Episode(series, 1, 2, recent); var anotherSeries = f.Series("202");
+    series.IsLocked = true; // Jellyfin still derives the last media date for locked series.
     var unrelated = f.Episode(anotherSeries, 1, 1, recent);
     await f.Service.ReconcileAsync(default);
     Check(upgrade.DateCreated == old && upgradedSpecial.DateCreated == old, "Episode and special upgrades must retain dates");
     Check(next.DateCreated == recent && unrelated.DateCreated == recent, "New episodes and other series must stay new");
+    Check(series.DateLastMediaAdded == recent, "A new episode must keep the series recent");
+    f.Items.Remove(next); upgrade.DateCreated = recent; series.FailNextWrite = true;
+    await Throws<IOException>(() => f.Event(upgrade));
+    Check(series.DateLastMediaAdded == recent,
+        "A failed parent write must revert the cached date");
+    f.Restart(); await f.Service.ReconcileAsync(default);
+    Check(series.DateLastMediaAdded == old, "An upgrade alone must not promote a series");
+    series.DateLastMediaAdded = recent; // A late series refresh overwrote the correction.
+    await f.Service.ReconcileAsync(default);
+    Check(series.DateLastMediaAdded == old, "Repair a stale series even when its episodes already have the right dates");
+    await f.Service.ReconcileAsync(default);
+    upgrade.DateCreated = old.AddDays(1); await f.Event(upgrade, ItemUpdateType.MetadataEdit);
+    Check(series.SavedDates.SequenceEqual(new DateTime?[] { recent, old, old, old.AddDays(1) }),
+        "Persist each changed series date once and skip unchanged dates");
 }
 ));
 tests.Add(("Combined episodes match only the same series, season and range", async () =>
@@ -1385,6 +1401,9 @@ public sealed class Fixture : IDisposable
             {
                 case "GetItemList":
                     var query = (InternalItemsQuery)a![0]!;
+                    if (query.AncestorIds is { Length: > 0 })
+                        return Items.OfType<Episode>().Where(e => query.AncestorIds.Contains(e.SeriesId) && e.IsVirtualItem == query.IsVirtualItem)
+                            .OrderByDescending(e => query.OrderBy.FirstOrDefault().Item1 == ItemSortBy.DateCreated ? e.DateCreated : default).Cast<BaseItem>().ToList();
                     return Items.Where(i => i is MediaBrowser.Controller.Entities.Movies.Movie or MediaBrowser.Controller.Entities.TV.Episode)
                         .Where(i => query.IsVirtualItem is not { } virtualItem || i.IsVirtualItem == virtualItem).ToList();
                 case "GetItemById": return Items.FirstOrDefault(i => i.Id == (Guid)a![0]!);
@@ -1413,9 +1432,9 @@ public sealed class Fixture : IDisposable
         var item = new TestMovie { Id = Guid.NewGuid(), Name = "Example movie", Path = "/media/movie.mkv", DateCreated = date };
         if (provider is not null) item.SetProviderId(MetadataProvider.Tmdb, provider); Items.Add(item); return item;
     }
-    public Series Series(string provider)
+    public TestSeries Series(string provider)
     {
-        var item = new Series { Id = Guid.NewGuid(), Name = "Example series" };
+        var item = new TestSeries { Id = Guid.NewGuid(), Name = "Example series" };
         item.SetProviderId(MetadataProvider.Tvdb, provider); Items.Add(item); return item;
     }
     public TestEpisode Episode(Series series, int season, int number, DateTime date)
@@ -1471,4 +1490,15 @@ public sealed class TestClock : TimeProvider
     private DateTimeOffset _now = new(2026, 10, 2, 0, 0, 0, TimeSpan.Zero);
     public override DateTimeOffset GetUtcNow() => _now;
     public void Advance(TimeSpan duration) => _now += duration;
+}
+public sealed class TestSeries : Series
+{
+    public bool FailNextWrite { get; set; }
+    public List<DateTime?> SavedDates { get; } = new();
+    public override Task UpdateToRepositoryAsync(ItemUpdateType reason, CancellationToken ct)
+    {
+        if (FailNextWrite) { FailNextWrite = false; throw new IOException("Simulated series write failure"); }
+        SavedDates.Add(DateLastMediaAdded);
+        return Task.CompletedTask;
+    }
 }
