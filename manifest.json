@@ -1,0 +1,21 @@
+[
+  {
+    "guid": "c7d4af3e-1b9d-4f06-b0c8-cce9bc55ac91",
+    "name": "First Added",
+    "description": "Preserve original date-added timestamps across movie and episode file replacements.",
+    "overview": "Preserve original date-added timestamps",
+    "owner": "tyvsmith",
+    "category": "Metadata",
+    "imageUrl": "https://raw.githubusercontent.com/tyvsmith/jellyfin-plugin-first-added/main/assets/logo.png",
+    "versions": [
+      {
+        "version": "0.2.0.0",
+        "changelog": "Preserve existing copies, retry event writes and update series dates.",
+        "targetAbi": "12.4.0.0",
+        "timestamp": "2026-12-20T00:00:00Z",
+        "sourceUrl": "https://github.com/tyvsmith/jellyfin-plugin-first-added/releases/download/v0.2.0.0/first-added_0.2.0.0.zip",
+        "checksum": "fd0193e18edc2d6d9b12854b28aa1885"
+      }
+    ]
+  }
+]

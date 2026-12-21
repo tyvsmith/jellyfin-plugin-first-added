@@ -11,7 +11,13 @@ Version **0.2.0.0** targets Jellyfin 12.4 and .NET 10. Back up the settings and 
 
 ## Setup
 
-1. Build a package using the commands below. Extract its DLL into a dedicated folder beneath Jellyfin's plugin directory and restart Jellyfin.
+Add this URL under **Dashboard → Plugins → Repositories**.
+
+```text
+https://raw.githubusercontent.com/tyvsmith/jellyfin-plugin-first-added/main/manifest.json
+```
+
+1. Install **First Added** from the catalog and restart Jellyfin.
 2. Open Dashboard → Plugins → First Added. Leave preservation disabled initially.
 3. Select libraries and item types, then save settings.
 4. Initialize selected libraries. This records their **current Jellyfin dates** without changing media metadata.
