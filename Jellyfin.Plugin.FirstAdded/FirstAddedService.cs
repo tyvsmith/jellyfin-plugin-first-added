@@ -556,7 +556,7 @@ public sealed class FirstAddedService
         if (_configuration().RespectManualDateEdits && reason.HasFlag(ItemUpdateType.MetadataEdit)
             && !(backup?.PendingWrite == true && date == backup.PreviousDateUtc)
             && State.Observations.TryGetValue(id, out var observed) && observed.LastDateUtc != date
-            && (backup is null || date != backup.AppliedDateUtc))
+            && (backup is null || backup.ManualOverride || date != backup.AppliedDateUtc))
         {
             MarkSeries(item);
             record.FirstAddedUtc = date;
