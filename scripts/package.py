@@ -43,7 +43,7 @@ metadata = {
     "name": "First Added",
     "overview": "Preserve original date-added timestamps",
     "owner": repository.split("/")[0],
-    "targetAbi": "12.4.0.0",
+    "targetAbi": "12.0.0.0",
     "version": version,
     "changelog": "Preserve existing copies, retry event writes and update series dates.",
     "timestamp": "2026-12-20T00:00:00Z",

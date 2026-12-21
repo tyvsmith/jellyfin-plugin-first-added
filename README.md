@@ -6,7 +6,7 @@ Preserve the original date a movie or episode entered your library when a qualit
 
 Based on [the elmakus fixes](https://github.com/elmakus/jellyfin-plugin-first-added/commit/957453472974889463ff0fce9a92cd76eb70909e) to [First Added](https://github.com/idontwantfame/jellyfin-plugin-first-added). This fork shares the original GUID. Install only one copy.
 
-Version **0.2.0.0** targets Jellyfin 12.4 and .NET 10. Back up the settings and ledger before upgrading.
+Source builds target Jellyfin 12.0 and .NET 10. The published 0.2.0.0 package requires Jellyfin 12.4. Back up the settings and ledger before upgrading.
 
 
 ## Setup
