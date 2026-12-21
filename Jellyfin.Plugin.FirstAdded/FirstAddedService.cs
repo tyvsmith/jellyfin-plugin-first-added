@@ -420,6 +420,22 @@ public sealed class FirstAddedService
         return new RunResult(recorded, restored, skipped);
     }, ct);
 
+    internal Task<Guid[]> PendingWritesAsync(CancellationToken ct) => Exclusive(() =>
+        Task.FromResult(State.Writes.Values.Where(w => w.PendingWrite && !w.PendingRollback && !w.ManualOverride)
+            .Select(w => Guid.Parse(w.ItemId)).ToArray()), ct);
+
+    private static async Task WriteDateAsync(BaseItem item, DateTime target, CancellationToken ct)
+    {
+        var previous = item.DateCreated;
+        item.DateCreated = target;
+        try { await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false); }
+        catch
+        {
+            if (item.DateCreated == target) item.DateCreated = previous;
+            throw;
+        }
+    }
+
     public Task<int> ConfirmRemovalAsync(CancellationToken ct) => Exclusive(() =>
     {
         if (_configuration().Enabled && State.Records.Values.Any(r => r.Deletion is { AbsentSinceUtc: null }))
@@ -493,6 +509,7 @@ public sealed class FirstAddedService
             }
         }
         if (_configuration().RespectManualDateEdits && reason.HasFlag(ItemUpdateType.MetadataEdit)
+            && !(backup?.PendingWrite == true && date == backup.PreviousDateUtc)
             && State.Observations.TryGetValue(id, out var observed) && observed.LastDateUtc != date
             && (backup is null || date != backup.AppliedDateUtc))
         {
@@ -529,8 +546,7 @@ public sealed class FirstAddedService
         State.Writes[id] = backup;
         _store.Save(State); // Durable recovery journal BEFORE touching Jellyfin.
         if (!StillMatches(item, identity, date)) return "Changed during write";
-        item.DateCreated = record.FirstAddedUtc;
-        await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+        await WriteDateAsync(item, record.FirstAddedUtc, ct).ConfigureAwait(false);
         backup.PendingWrite = false;
         State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = backup.AppliedDateUtc };
         _store.Save(State);
@@ -559,8 +575,7 @@ public sealed class FirstAddedService
             backup.PendingRollback = true;
             _store.Save(State);
             if (!StillMatches(item, identity, date)) { skipped++; continue; }
-            item.DateCreated = backup.OriginalDateUtc;
-            await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+            await WriteDateAsync(item, backup.OriginalDateUtc, ct).ConfigureAwait(false);
             State.Writes.Remove(id);
             State.Observations[id] = new() { RecordId = backup.RecordId, LastDateUtc = backup.OriginalDateUtc };
             _store.Save(State);

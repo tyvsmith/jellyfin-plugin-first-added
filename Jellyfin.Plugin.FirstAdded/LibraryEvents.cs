@@ -41,18 +41,40 @@ public sealed class LibraryEvents : BackgroundService
     {
         try
         {
+            await RetryAsync(async () =>
+            {
+                foreach (var id in await _service.PendingWritesAsync(stoppingToken))
+                    if (_library.GetItemById(id) is { } item)
+                        _changes.Writer.TryWrite(new(id, IdentityBuilder.Utc(item.DateCreated), ItemUpdateType.None));
+            }, stoppingToken);
             await foreach (var change in _changes.Reader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
             {
-                try
+                await RetryAsync(async () =>
                 {
                     if (change.Removed) await _service.ConfirmRemovalAsync(stoppingToken).ConfigureAwait(false);
                     else await _service.ProcessEventAsync(change.Id, change.Date, change.Reason, stoppingToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-                catch (Exception ex) { _logger.LogError(ex, "First Added could not process a library event; preservation will retry on the next run."); }
+                }, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+    private async Task RetryAsync(Func<Task> action, CancellationToken ct)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try { await action().ConfigureAwait(false); return; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                if (attempt == 3)
+                {
+                    _logger.LogError(ex, "First Added retries exhausted. Run reconciliation after resolving the error.");
+                    return;
+                }
+                _logger.LogWarning(ex, "Retrying First Added operation");
+                await Task.Delay(250 << (2 * attempt), ct).ConfigureAwait(false);
+            }
+        }
     }
     public override async Task StopAsync(CancellationToken ct)
     {

@@ -358,8 +358,20 @@ tests.Add(("Repository failure and restart keep a durable retryable journal", as
     using var f = new Fixture(); var movie = f.Movie("803", old); await f.Service.InitializeAsync(default); movie.DateCreated = recent;
     movie.FailNextWrite = true; await Throws<IOException>(() => f.Event(movie));
     Check(f.Store.Load().Writes.Single().Value.PendingWrite, "Failed write must retain journal");
-    f.Restart(); await f.Event(movie, ItemUpdateType.MetadataEdit);
-    Check(movie.Writes == 1 && movie.DateCreated == old && !f.Store.Load().Writes.Single().Value.PendingWrite, "Retry must commit even if in-memory date already equals target");
+    Check(movie.DateCreated == recent, "A failed write must revert the cached date");
+    var other = f.Movie("804", old);
+    await f.Event(other);
+    other.DateCreated = recent; other.FailNextWrite = true;
+    await Throws<IOException>(() => f.Event(other));
+    await f.Event(other, ItemUpdateType.MetadataEdit);
+    Check(other.DateCreated == old && other.Writes == 1, "A metadata edit at the reverted date must retry the pending write");
+    f.Restart();
+    using var host = new LibraryEvents(f.Library, f.Service, NullLogger<LibraryEvents>.Instance);
+    await host.StartAsync(default);
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    while (movie.Writes == 0) await Task.Delay(10, timeout.Token);
+    await host.StopAsync(timeout.Token);
+    Check(movie.Writes == 1 && movie.DateCreated == old && !f.Store.Load().Writes.Values.Any(w => w.PendingWrite), "Startup must complete the interrupted write without a library event");
 }
 ));
 tests.Add(("Manual edits supersede an interrupted write", async () =>
@@ -435,11 +447,12 @@ tests.Add(("Real store uses private permissions, atomic saves and a previous bac
     if (!OperatingSystem.IsWindows()) Check((File.GetUnixFileMode(f.LedgerPath) & (UnixFileMode.GroupRead | UnixFileMode.OtherRead)) == 0, "Ledger must be private to service account");
 }
 ));
-tests.Add(("Hosted events route changes and unsubscribe at shutdown", async () =>
+tests.Add(("Hosted events retry failed writes and unsubscribe at shutdown", async () =>
 {
     using var f = new Fixture(); var movie = f.Movie("1101", old); await f.Service.InitializeAsync(default);
     using var host = new LibraryEvents(f.Library, f.Service, NullLogger<LibraryEvents>.Instance);
     await host.StartAsync(default); Check(f.Updated is not null && f.Added is not null, "Host must subscribe to both events");
+    movie.FailNextWrite = true;
     movie.DateCreated = recent; f.Updated!(f.Library, new() { Item = movie, UpdateReason = ItemUpdateType.MetadataImport });
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
     while (movie.Writes == 0) await Task.Delay(10, timeout.Token);
