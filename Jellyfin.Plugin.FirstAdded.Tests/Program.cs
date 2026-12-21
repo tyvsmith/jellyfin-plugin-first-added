@@ -380,8 +380,26 @@ tests.Add(("Repository failure and restart keep a durable retryable journal", as
     using var f = new Fixture(); var movie = f.Movie("803", old); await f.Service.InitializeAsync(default); movie.DateCreated = recent;
     movie.FailNextWrite = true; await Throws<IOException>(() => f.Event(movie));
     Check(f.Store.Load().Writes.Single().Value.PendingWrite, "Failed write must retain journal");
-    f.Restart(); await f.Event(movie, ItemUpdateType.MetadataEdit);
-    Check(movie.Writes == 1 && movie.DateCreated == old && !f.Store.Load().Writes.Single().Value.PendingWrite, "Retry must commit even if in-memory date already equals target");
+    Check(movie.DateCreated == recent, "A failed write must revert the cached date");
+    var other = f.Movie("804", old);
+    await f.Event(other);
+    other.DateCreated = recent; other.FailNextWrite = true;
+    await Throws<IOException>(() => f.Event(other));
+    await f.Event(other, ItemUpdateType.MetadataEdit);
+    Check(other.DateCreated == old && other.Writes == 1, "A metadata edit at the reverted date must retry the pending write");
+    var committed = f.Movie("807", old); await f.Event(committed);
+    committed.DateCreated = recent;
+    f.Store.AfterSave = () => { f.Store.AfterSave = null; f.Store.FailNextSave = true; };
+    await Throws<IOException>(() => f.Event(committed));
+    await f.Event(committed);
+    Check(!f.Store.Load().Writes[committed.Id.ToString("N")].PendingWrite, "Retry must clear a committed write after journal save failure");
+    f.Restart();
+    using var host = new LibraryEvents(f.Library, f.Service, NullLogger<LibraryEvents>.Instance);
+    await host.StartAsync(default);
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    while (movie.Writes == 0) await Task.Delay(10, timeout.Token);
+    await host.StopAsync(timeout.Token);
+    Check(movie.Writes == 1 && movie.DateCreated == old && !f.Store.Load().Writes.Values.Any(w => w.PendingWrite), "Startup must complete the interrupted write without a library event");
 }
 ));
 tests.Add(("Manual edits supersede an interrupted write", async () =>
@@ -433,6 +451,7 @@ tests.Add(("Interrupted rollback remains retryable after restart", async () =>
 {
     using var f = new Fixture(); var movie = f.Movie("904", old); await f.Service.InitializeAsync(default); movie.DateCreated = recent; await f.Event(movie);
     movie.FailNextWrite = true; await Throws<IOException>(() => f.Service.RollbackAsync(default));
+    Check(movie.DateCreated == old, "Failed rollback must restore the cached date");
     Check(f.Store.Load().Writes.Single().Value.PendingRollback && f.Store.Load().InitializedScopes.Count == 0, "Interrupted rollback must retain journal and revoked scopes");
     f.Restart(); await f.Service.RollbackAsync(default);
     Check(movie.DateCreated == recent && f.Store.Load().Writes.Count == 0, "Restart must finish interrupted rollback");
@@ -457,15 +476,20 @@ tests.Add(("Real store uses private permissions, atomic saves and a previous bac
     if (!OperatingSystem.IsWindows()) Check((File.GetUnixFileMode(f.LedgerPath) & (UnixFileMode.GroupRead | UnixFileMode.OtherRead)) == 0, "Ledger must be private to service account");
 }
 ));
-tests.Add(("Hosted events route changes and unsubscribe at shutdown", async () =>
+tests.Add(("Hosted events retry failed writes and unsubscribe at shutdown", async () =>
 {
     using var f = new Fixture(); var movie = f.Movie("1101", old); await f.Service.InitializeAsync(default);
     using var host = new LibraryEvents(f.Library, f.Service, NullLogger<LibraryEvents>.Instance);
     await host.StartAsync(default); Check(f.Updated is not null && f.Added is not null, "Host must subscribe to both events");
+    var blocked = f.Movie("1102", old); await f.Event(blocked);
+    blocked.DateCreated = recent; f.Store.FailNextSave = true;
+    f.Updated!(f.Library, new() { Item = blocked, UpdateReason = ItemUpdateType.MetadataImport });
+    movie.NextWriteError = new TimeoutException();
     movie.DateCreated = recent; f.Updated!(f.Library, new() { Item = movie, UpdateReason = ItemUpdateType.MetadataImport });
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
     while (movie.Writes == 0) await Task.Delay(10, timeout.Token);
-    Check(movie.DateCreated == old, "Hosted event must apply restoration");
+    Check(movie.DateCreated == old, "Hosted event must retry a timeout");
+    Check(blocked.Writes == 0, "A ledger error must not trigger a repository retry");
     await host.StopAsync(default); Check(f.Updated is null && f.Added is null && f.Removed is null, "Shutdown must unsubscribe handlers");
 }
 ));
@@ -1477,11 +1501,12 @@ public sealed class TestStore(ILedgerStore inner) : ILedgerStore
 public sealed class TestMovie : Movie
 {
     public int Writes { get; private set; }
-    public bool FailNextWrite { get; set; }
+    public Exception? NextWriteError { get; set; }
+    public bool FailNextWrite { set => NextWriteError = value ? new IOException("Simulated repository failure") : null; }
     public override Task UpdateToRepositoryAsync(ItemUpdateType reason, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (FailNextWrite) { FailNextWrite = false; throw new IOException("Simulated repository failure"); }
+        if (NextWriteError is { } error) { NextWriteError = null; throw error; }
         Writes++; return Task.CompletedTask;
     }
 }
