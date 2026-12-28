@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/tyvsmith/jellyfin-plugin-first-added/main/assets/logo.png",
     "versions": [
       {
+        "version": "0.3.0.0",
+        "changelog": "Correct series recency, retry interrupted writes, respect manual date changes and restore upstream duplicate handling, optional Arr webhooks and the default hourly task.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-28T00:00:00Z",
+        "sourceUrl": "https://github.com/tyvsmith/jellyfin-plugin-first-added/releases/download/v0.3.0.0/first-added_0.3.0.0.zip",
+        "checksum": "7b81b1b37f832df715b7a4430286e5b4"
+      },
+      {
         "version": "0.2.0.0",
         "changelog": "Preserve existing copies, retry event writes and update series dates.",
         "targetAbi": "12.4.0.0",
