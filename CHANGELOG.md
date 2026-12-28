@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0.0
+
+- Correct series recency, retry interrupted writes, respect manual date changes and restore upstream duplicate handling, optional Arr webhooks and the default hourly task.
+
+## 0.1.1.3 (fork)
+
+- Seed newly encountered duplicate identities from their oldest eligible copy during reconciliation.
+- Optionally accept whole-entry Radarr and Sonarr deletion notifications using a dedicated scoped webhook credential.
+- Preserve dates for returns within two hours of confirmed last-copy absence, and record a new acquisition after the grace period when storage and identity are unambiguous.
+- Keep prior dates on unknown or late unconfirmed removals, and retain recovery journals.
+
 ## 0.1.1.2 (fork)
 
 - Consume completed manual edit captures without losing concurrent edits or failed-save retries.

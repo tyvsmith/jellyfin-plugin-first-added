@@ -43,10 +43,10 @@ metadata = {
     "name": "First Added",
     "overview": "Preserve original date-added timestamps",
     "owner": repository.split("/")[0],
-    "targetAbi": "12.4.0.0",
+    "targetAbi": "12.0.0.0",
     "version": version,
-    "changelog": "Preserve existing copies, retry event writes and update series dates.",
-    "timestamp": "2026-12-20T00:00:00Z",
+    "changelog": "Correct series recency, retry interrupted writes, respect manual date changes and restore upstream duplicate handling, optional Arr webhooks and the default hourly task.",
+    "timestamp": "2026-12-28T00:00:00Z",
 }
 (output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 entry = {key: metadata[key] for key in ("version", "changelog", "targetAbi", "timestamp")}

@@ -34,6 +34,16 @@ public sealed class LedgerStore : ILedgerStore
         {
             if (id != record.Id || !Guid.TryParseExact(id, "N", out _) || !ValidDate(record.FirstAddedUtc) || record.Keys.Count == 0)
                 throw new InvalidDataException("Invalid or conflicting identity in the First Added ledger.");
+            if (record.Deletion is { } deletion
+                && (string.IsNullOrWhiteSpace(deletion.Scope) || deletion.RequestedFolders.Count == 0
+                    || deletion.KnownFolders.Count == 0
+                    || deletion.RequestedFolders.Concat(deletion.KnownFolders).Any(folder => !Path.IsPathFullyQualified(folder))
+                    || deletion.RequestedFolders.Any(folder => !deletion.KnownFolders.Contains(folder, StringComparer.Ordinal))
+                    || !ValidDate(deletion.RequestedUtc)
+                    || (deletion.AbsentSinceUtc is { } absent && (!ValidDate(absent) || absent < deletion.RequestedUtc))))
+                throw new InvalidDataException("Invalid First Added deletion intent.");
+            if (record.LastDeletionIds?.Any(entry => !Path.IsPathFullyQualified(entry.Key) || entry.Value <= 0) == true)
+                throw new InvalidDataException("Invalid First Added deletion notification ID.");
             var recordKeys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var key in record.Keys)
                 // Shared episode IMDb aliases are intentional; every other key must be globally unique.

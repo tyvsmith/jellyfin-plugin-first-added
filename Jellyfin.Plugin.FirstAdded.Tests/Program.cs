@@ -1,4 +1,8 @@
+using Jellyfin.Data.Enums;
 using System.Reflection;
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using System.Text;
 using System.Text.Json;
 using Jellyfin.Plugin.FirstAdded;
@@ -81,8 +85,19 @@ tests.Add(("Episodes match series and numbering, including specials", async () =
     Check(upgrade.DateCreated == old && upgradedSpecial.DateCreated == old, "Episode and special upgrades must retain dates");
     Check(next.DateCreated == recent && unrelated.DateCreated == recent, "New episodes and other series must stay new");
     Check(series.DateLastMediaAdded == recent, "A new episode must keep the series recent");
-    f.Items.Remove(next); upgrade.DateCreated = recent; await f.Service.ReconcileAsync(default);
+    f.Items.Remove(next); upgrade.DateCreated = recent; series.FailNextWrite = true;
+    await Throws<IOException>(() => f.Event(upgrade));
+    Check(series.DateLastMediaAdded == recent,
+        "A failed parent write must revert the cached date");
+    f.Restart(); await f.Service.ReconcileAsync(default);
     Check(series.DateLastMediaAdded == old, "An upgrade alone must not promote a series");
+    series.DateLastMediaAdded = recent; // A late series refresh overwrote the correction.
+    await f.Service.ReconcileAsync(default);
+    Check(series.DateLastMediaAdded == old, "Repair a stale series even when its episodes already have the right dates");
+    await f.Service.ReconcileAsync(default);
+    upgrade.DateCreated = old.AddDays(1); await f.Event(upgrade, ItemUpdateType.MetadataEdit);
+    Check(series.SavedDates.SequenceEqual(new DateTime?[] { recent, old, old, old.AddDays(1) }),
+        "Persist each changed series date once and skip unchanged dates");
 }
 ));
 tests.Add(("Combined episodes match only the same series, season and range", async () =>
@@ -296,11 +311,6 @@ tests.Add(("Duplicate versions seed the earliest current date only once", async 
     using var f = new Fixture(); var later = f.Movie("501", recent); f.Movie("501", old);
     await f.Service.InitializeAsync(default);
     Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old && later.Writes == 0, "Initialization must choose earliest existing version without writes");
-    await f.Event(later, ItemUpdateType.MetadataImport); await f.Service.ReconcileAsync(default);
-    Check(later.DateCreated == recent && later.Writes == 0, "Routine refresh must preserve an existing copy");
-    later.SetProviderId(MetadataProvider.Imdb, "tt0000501");
-    await f.Event(later); await f.Event(later);
-    Check(later.Writes == 0 && later.DateCreated == recent, "Learning an alias must preserve a distinct original date");
     later.DateCreated = old.AddYears(-1); await f.Service.InitializeAsync(default);
     Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old, "Repeated initialization must not rewrite stored history");
 }
@@ -324,8 +334,9 @@ tests.Add(("Manual date edits become the baseline; unrelated metadata edits do n
     Check(await f.Event(movie, ItemUpdateType.MetadataEdit) == "Manual date retained", "Manual date must be preserved");
     Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == manual, "Manual date must become future baseline");
     movie.DateCreated = old; await f.Event(movie, ItemUpdateType.MetadataEdit);
-    Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old, "Returning to the applied date must count as an edit");
+    Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old, "Editing back to the applied date must update the baseline");
     movie.DateCreated = manual; await f.Event(movie, ItemUpdateType.MetadataEdit);
+    Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == manual, "Further edits must still update the baseline");
     await f.Event(movie, ItemUpdateType.MetadataEdit); Check(movie.DateCreated == manual, "Unchanged date with metadata edit must remain stable");
     movie.DateCreated = recent; await f.Event(movie); Check(movie.DateCreated == manual, "Next upgrade must use manual baseline");
     await f.Service.RollbackAsync(default);
@@ -367,8 +378,20 @@ tests.Add(("Repository failure and restart keep a durable retryable journal", as
     using var f = new Fixture(); var movie = f.Movie("803", old); await f.Service.InitializeAsync(default); movie.DateCreated = recent;
     movie.FailNextWrite = true; await Throws<IOException>(() => f.Event(movie));
     Check(f.Store.Load().Writes.Single().Value.PendingWrite, "Failed write must retain journal");
-    f.Restart(); await f.Event(movie, ItemUpdateType.MetadataEdit);
-    Check(movie.Writes == 1 && movie.DateCreated == old && !f.Store.Load().Writes.Single().Value.PendingWrite, "Retry must commit the pending write after reverting the failed change");
+    Check(movie.DateCreated == recent, "A failed write must revert the cached date");
+    var other = f.Movie("804", old);
+    await f.Event(other);
+    other.DateCreated = recent; other.FailNextWrite = true;
+    await Throws<IOException>(() => f.Event(other));
+    await f.Event(other, ItemUpdateType.MetadataEdit);
+    Check(other.DateCreated == old && other.Writes == 1, "A metadata edit at the reverted date must retry the pending write");
+    f.Restart();
+    using var host = new LibraryEvents(f.Library, f.Service, NullLogger<LibraryEvents>.Instance);
+    await host.StartAsync(default);
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    while (movie.Writes == 0) await Task.Delay(10, timeout.Token);
+    await host.StopAsync(timeout.Token);
+    Check(movie.Writes == 1 && movie.DateCreated == old && !f.Store.Load().Writes.Values.Any(w => w.PendingWrite), "Startup must complete the interrupted write without a library event");
 }
 ));
 tests.Add(("Manual edits supersede an interrupted write", async () =>
@@ -444,24 +467,27 @@ tests.Add(("Real store uses private permissions, atomic saves and a previous bac
     if (!OperatingSystem.IsWindows()) Check((File.GetUnixFileMode(f.LedgerPath) & (UnixFileMode.GroupRead | UnixFileMode.OtherRead)) == 0, "Ledger must be private to service account");
 }
 ));
-tests.Add(("Hosted events route changes and unsubscribe at shutdown", async () =>
+tests.Add(("Hosted events retry failed writes and unsubscribe at shutdown", async () =>
 {
     using var f = new Fixture(); var movie = f.Movie("1101", old); await f.Service.InitializeAsync(default);
-    Check(!new PreserveDatesTask(f.Service).GetDefaultTriggers().Any(), "No periodic sweeps");
-    movie.FailNextWrite = true;
     using var host = new LibraryEvents(f.Library, f.Service, NullLogger<LibraryEvents>.Instance);
     await host.StartAsync(default); Check(f.Updated is not null && f.Added is not null, "Host must subscribe to both events");
+    movie.FailNextWrite = true;
     movie.DateCreated = recent; f.Updated!(f.Library, new() { Item = movie, UpdateReason = ItemUpdateType.MetadataImport });
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
     while (movie.Writes == 0) await Task.Delay(10, timeout.Token);
     Check(movie.DateCreated == old, "Hosted event must apply restoration");
-    await host.StopAsync(default); Check(f.Updated is null && f.Added is null, "Shutdown must unsubscribe handlers");
+    await host.StopAsync(default); Check(f.Updated is null && f.Added is null && f.Removed is null, "Shutdown must unsubscribe handlers");
 }
 ));
 tests.Add(("Admin API and release DLL privacy", () =>
 {
     var attribute = typeof(FirstAddedController).GetCustomAttribute<AuthorizeAttribute>();
-    Check(attribute?.Policy == "RequiresElevation", "Every API endpoint must require administrator elevation");
+    Check(attribute?.Policy == "RequiresElevation"
+        && typeof(FirstAddedController).GetMethods().All(m => m.GetCustomAttribute<AllowAnonymousAttribute>() is null),
+        "Administrative endpoints must require administrator elevation");
+    Check(typeof(ArrDeletionController).GetMethod("Notify")!.GetCustomAttribute<AllowAnonymousAttribute>() is not null,
+        "Only the dedicated callback uses scoped authentication");
     var dll = File.ReadAllBytes(typeof(Plugin).Assembly.Location);
     var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     Check(!Encoding.UTF8.GetString(dll).Contains(home, StringComparison.OrdinalIgnoreCase)
@@ -958,6 +984,399 @@ tests.Add(("A sweep records the earliest eligible copy of a new identity", async
             "A later older copy must not revise an existing baseline");
     }
 }));
+tests.Add(("Whole movie deletion resets only after confirmed absence and two hours", async () =>
+{
+    foreach (var hours in new[] { 1.99, 2.0, 48.0 })
+    {
+        using var f = new Fixture();
+        var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+        var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+        var movie = f.Movie("29801", old); movie.Path = path;
+        await f.Service.InitializeAsync(default);
+        Check(await f.Service.RequestDeletionAsync(new("MovieDelete", false, new(29801, folder, Id: 1)), default) == 0,
+            "Removing Arr monitoring alone must not arm a deletion");
+        Check(await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29801, folder, Id: 1)), default) == 1,
+            "A whole deletion request can be recorded before files are deleted");
+        await f.Service.ReconcileAsync(default);
+        Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is null, "Present copies cannot start grace");
+        f.Items.Remove(movie); Directory.Delete(folder, true);
+        f.Clock.Advance(TimeSpan.FromMinutes(5)); await f.Service.ReconcileAsync(default);
+        var absent = f.Clock.GetUtcNow().UtcDateTime;
+        Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc == absent, "Grace starts only on confirmed disappearance");
+        f.Restart();
+        Check(await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29801, folder, Id: 1)), default) == 0,
+            "Repeated notifications must not restart grace");
+        f.Clock.Advance(TimeSpan.FromHours(hours)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+        var returned = f.Movie("29801", f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+        var acquired = returned.DateCreated;
+        var preview = (await f.Service.PreviewAsync(default)).Single();
+        Check(preview.Action == (hours >= 2 ? "Record new acquisition" : "Restore"), "Preview predicts reacquisition");
+        await f.Event(returned);
+        Check(returned.DateCreated == (hours >= 2 ? acquired : old), "Boundary is inclusive after two hours");
+        Check(f.Store.Load().Records.Single().Value.Deletion is null, "Returning title consumes deletion intent");
+    }
+}));
+tests.Add(("Unknown removal, retained versions and unavailable roots cannot arm grace", async () =>
+{
+    using var f = new Fixture();
+    var firstFolder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var secondFolder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "4k")).FullName;
+    var first = f.Movie("29802", old); first.Path = Path.Combine(firstFolder, "movie.mkv"); File.WriteAllText(first.Path, "test");
+    var other = f.Movie("29802", old); other.Path = Path.Combine(secondFolder, "movie.mkv"); File.WriteAllText(other.Path, "test");
+    await f.Service.InitializeAsync(default);
+    f.Items.Remove(first); Directory.Delete(firstFolder, true);
+    Check(await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29802, firstFolder, Id: 1)), default) == 1
+        && f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is null,
+        "A remaining version in another folder prevents grace");
+    f.Items.Remove(other); Directory.Delete(secondFolder, true);
+    f.Clock.Advance(TimeSpan.FromMinutes(5)); await f.Service.ReconcileAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is null, "Unknown disappearance never confirms deletion history");
+    f.Clock.Advance(TimeSpan.FromDays(2)); await f.Service.ReconcileAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion is null, "Unconfirmed request expires");
+    Directory.Move(f.MediaRoot, f.MediaRoot + "-offline");
+    Check(await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29802, secondFolder, Id: 1)), default) == 0,
+        "Unavailable storage cannot establish absence");
+    Directory.Move(f.MediaRoot + "-offline", f.MediaRoot);
+    Directory.CreateDirectory(secondFolder);
+    var returned = f.Movie("29802", f.Clock.GetUtcNow().UtcDateTime); returned.Path = Path.Combine(secondFolder, "movie.mkv"); File.WriteAllText(returned.Path, "test");
+    await f.Event(returned); Check(returned.DateCreated == old, "Unknown removal preserves history");
+}));
+tests.Add(("Series deletion applies to exact recorded episodes and ranges only", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "series")).FullName;
+    var series = f.Series("29803"); var unrelated = f.Series("29804");
+    var first = f.Episode(series, 1, 1, old); var pack = f.Episode(series, 1, 2, old); pack.IndexNumberEnd = 3;
+    var other = f.Episode(unrelated, 1, 1, old);
+    first.Path = Path.Combine(folder, "first.mkv"); pack.Path = Path.Combine(folder, "pack.mkv");
+    File.WriteAllText(first.Path, "test"); File.WriteAllText(pack.Path, "test");
+    await f.Service.InitializeAsync(default);
+    f.Items.Remove(first); f.Items.Remove(pack); Directory.Delete(folder, true);
+    Check(await f.Service.RequestDeletionAsync(new("SeriesDelete", true, Series: new(29803, folder, Id: 1)), default) == 2,
+        "Only exact series identities are armed");
+    f.Restart(); f.Clock.Advance(TimeSpan.FromHours(3)); Directory.CreateDirectory(folder);
+    var returned = f.Episode(series, 1, 1, f.Clock.GetUtcNow().UtcDateTime);
+    returned.Path = Path.Combine(folder, "first.mkv"); File.WriteAllText(returned.Path, "new");
+    await f.Event(returned);
+    Check(returned.DateCreated == f.Clock.GetUtcNow().UtcDateTime && other.DateCreated == old, "Reset the returning episode only");
+    Check(f.Store.Load().Records.Values.Count(r => r.Deletion?.AbsentSinceUtc is not null) == 1,
+        "Absent combined range retains its independent marker");
+}));
+tests.Add(("Consecutive explicit deletions of both versions start one grace period", async () =>
+{
+    using var f = new Fixture();
+    var hd = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "hd")).FullName;
+    var uhd = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "uhd")).FullName;
+    var first = f.Movie("29805", old); first.Path = Path.Combine(hd, "movie.mkv"); File.WriteAllText(first.Path, "test");
+    var second = f.Movie("29805", old); second.Path = Path.Combine(uhd, "movie.mkv"); File.WriteAllText(second.Path, "test");
+    await f.Service.InitializeAsync(default);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29805, hd, Id: 1)), default);
+    // Both Arr notifications can arrive before Jellyfin removes the old rows.
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29805, uhd, Id: 1)), default);
+    f.Items.Remove(first); Directory.Delete(hd, true);
+    await f.Service.ConfirmRemovalAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is null, "Last copy still exists");
+    f.Items.Remove(second); Directory.Delete(uhd, true); f.Clock.Advance(TimeSpan.FromMinutes(10));
+    await f.Service.ConfirmRemovalAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc == f.Clock.GetUtcNow().UtcDateTime,
+        "Both explicitly deleted versions confirm absence");
+}));
+tests.Add(("A new acquisition cannot be rolled back by a previous acquisition journal", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29806", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    movie.DateCreated = recent; await f.Event(movie);
+    Check(f.Store.Load().Writes.Count == 1, "Previous acquisition has a durable journal");
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29806, folder, Id: 1)), default);
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    movie.DateCreated = f.Clock.GetUtcNow().UtcDateTime; f.Items.Add(movie);
+    var acquired = movie.DateCreated;
+    await f.Event(movie);
+    Check(f.Store.Load().Writes.Single().Value.ManualOverride, "Old journal is retired without erasing it");
+    Check((await f.Service.RollbackAsync(default)).Restored == 0 && movie.DateCreated == acquired,
+        "Old acquisition cannot roll back the returning same item ID");
+}));
+tests.Add(("An early reacquisition processed late still preserves its old date", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29807", old); movie.Path = path; await f.Service.InitializeAsync(default);
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29807, folder, Id: 1)), default);
+    f.Clock.Advance(TimeSpan.FromMinutes(30)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var returned = f.Movie("29807", f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+    f.Clock.Advance(TimeSpan.FromHours(3)); await f.Service.ReconcileAsync(default);
+    Check(returned.DateCreated == old, "Use actual native date as well as the observation time");
+}));
+tests.Add(("Pending deletion cannot confirm during missing storage or a stale library row", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29808", old); movie.Path = path; await f.Service.InitializeAsync(default);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29808, folder, Id: 1)), default);
+    Directory.Delete(folder, true);
+    await f.Service.ConfirmRemovalAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is null, "Stale indexed copy blocks confirmation");
+    f.Items.Remove(movie);
+    Directory.Move(f.MediaRoot, f.MediaRoot + "-offline");
+    await f.Service.ConfirmRemovalAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is null, "Unavailable root blocks confirmation");
+    Directory.Move(f.MediaRoot + "-offline", f.MediaRoot);
+    await f.Service.ConfirmRemovalAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is not null, "Healthy root and no indexed copy confirm");
+}));
+tests.Add(("Late duplicate deletion notifications cannot rearm a new acquisition", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29809", old); movie.Path = path; await f.Service.InitializeAsync(default);
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    var deletion = new ArrDeletion("MovieDelete", true, new(29809, folder, Id: 11));
+    await f.Service.RequestDeletionAsync(deletion, default);
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var returned = f.Movie("29809", f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+    await f.Event(returned); var acquired = returned.DateCreated;
+    f.Restart();
+    Check(await f.Service.RequestDeletionAsync(deletion, default) == 0, "Same deleted Arr entry cannot arm again");
+    f.Items.Remove(returned); Directory.Delete(folder, true);
+    await f.Service.ConfirmRemovalAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion is null, "Unknown later disappearance cannot inherit an old notification");
+    f.Clock.Advance(TimeSpan.FromHours(3)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var again = f.Movie("29809", f.Clock.GetUtcNow().UtcDateTime); again.Path = path; await f.Event(again);
+    Check(again.DateCreated == acquired, "Unconfirmed loss preserves current acquisition");
+    f.Items.Remove(again); Directory.Delete(folder, true);
+    Check(await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29809, folder, Id: 12)), default) == 1,
+        "A newly created Arr entry has a new ID and can be deleted intentionally");
+}));
+tests.Add(("Invalid, mismatched and unrelated Arr notifications do nothing", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var movie = f.Movie("29810", old); movie.Path = Path.Combine(folder, "movie.mkv");
+    File.WriteAllText(movie.Path, "test"); movie.SetProviderId(MetadataProvider.Imdb, "tt0123456");
+    await f.Service.InitializeAsync(default);
+    var saves = f.Store.Saves;
+    foreach (var request in new ArrDeletion[] {
+        new("Test", false), new("MovieFileDelete", true, new(29810, folder, Id: 1)),
+        new("MovieDelete", true, new(29810, folder)), new("MovieDelete", true, new(29811, folder, Id: 1)),
+        new("MovieDelete", true, new(29810, folder, "tt9999999", 1)),
+        new("MovieDelete", true, new(29810, f.MediaRoot, Id: 1)),
+        new("MovieDelete", true, new(29810, Path.Combine(folder, "nested"), Id: 1))
+    }) Check(await f.Service.RequestDeletionAsync(request, default) == 0, "Only a scoped compatible whole deletion can arm");
+    Check(f.Store.Saves == saves, "Rejected notification must not write the ledger");
+    var json = JsonSerializer.Serialize(new { eventType = "MovieDelete", deletedFiles = true,
+        movie = new { id = 3, tmdbId = 29810, imdbId = "tt0123456", folderPath = folder }, instanceName = "Radarr" });
+    var payload = JsonSerializer.Deserialize<ArrDeletion>(json, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+    Check(await f.Service.RequestDeletionAsync(payload, default) == 1, "Native camel case payload is accepted");
+}));
+tests.Add(("Reacquisition cannot supersede a pending repository journal", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var movie = f.Movie("29812", old); movie.Path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(movie.Path, "test");
+    await f.Service.InitializeAsync(default);
+    movie.DateCreated = recent; movie.FailNextWrite = true;
+    await Throws<IOException>(() => f.Event(movie));
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    Check(await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29812, folder, Id: 1)), default) == 0,
+        "Never reset a record with pending journal recovery");
+    Check(f.Store.Load().Writes.Single().Value.PendingWrite, "Pending write survives deletion signal");
+}));
+tests.Add(("A locked copy returning during grace cancels the new acquisition", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29901", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29901, folder, Id: 1)), default);
+    f.Clock.Advance(TimeSpan.FromMinutes(30)); Directory.CreateDirectory(folder); File.WriteAllText(path, "returned");
+    var locked = f.Movie("29901", f.Clock.GetUtcNow().UtcDateTime); locked.Path = path; locked.IsLocked = true;
+    await f.Event(locked);
+    Check(f.Store.Load().Records.Single().Value.Deletion is null, "Locked return cancels the marker durably");
+    f.Items.Remove(locked); Directory.Delete(folder, true);
+    f.Restart();
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    var newerFolder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "uhd")).FullName;
+    var newer = f.Movie("29901", f.Clock.GetUtcNow().UtcDateTime); newer.Path = Path.Combine(newerFolder, "movie.mkv"); File.WriteAllText(newer.Path, "newer");
+    await f.Event(newer);
+    Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old && newer.DateCreated == old && locked.Writes == 0,
+        "An early locked returning copy must prevent a later baseline reset");
+}));
+tests.Add(("An earlier indexed copy blocks reacquisition before its event is processed", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29902", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29902, folder, Id: 1)), default);
+    f.Clock.Advance(TimeSpan.FromMinutes(30)); Directory.CreateDirectory(folder); File.WriteAllText(path, "returned");
+    var earlier = f.Movie("29902", f.Clock.GetUtcNow().UtcDateTime); earlier.Path = path;
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    var later = f.Movie("29902", f.Clock.GetUtcNow().UtcDateTime);
+    var uhd = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "uhd")).FullName;
+    later.Path = Path.Combine(uhd, "movie.mkv"); File.WriteAllText(later.Path, "newer");
+    var preview = (await f.Service.PreviewAsync(default)).Single(r => r.ItemId == later.Id.ToString("N"));
+    Check(preview.Action == "Restore", "Preview must not propose a reset when an earlier copy exists");
+    await f.Event(later); await f.Event(earlier);
+    Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old && later.DateCreated == old && earlier.DateCreated == old,
+        "Event ordering cannot reset the date when another copy returned during grace");
+}));
+tests.Add(("Failed saves do not consume deletion intent or commit a new acquisition", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29903", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    movie.DateCreated = recent; await f.Event(movie);
+    var original = File.ReadAllBytes(f.LedgerPath);
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    var deletion = new ArrDeletion("MovieDelete", true, new(29903, folder, Id: 1));
+    f.Store.FailNextSave = true;
+    await Throws<IOException>(() => f.Service.RequestDeletionAsync(deletion, default));
+    Check(File.ReadAllBytes(f.LedgerPath).SequenceEqual(original), "Failed request save must leave previous ledger unchanged");
+    Check(await f.Service.RequestDeletionAsync(deletion, default) == 1, "Same notification is retryable after failed save");
+    Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is not null, "Confirmed absence survives retry");
+    f.Clock.Advance(TimeSpan.FromHours(3)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    movie.DateCreated = f.Clock.GetUtcNow().UtcDateTime; f.Items.Add(movie);
+    var acquired = movie.DateCreated;
+    var before = File.ReadAllBytes(f.LedgerPath);
+    f.Store.FailNextSave = true;
+    await Throws<IOException>(() => f.Event(movie));
+    Check(File.ReadAllBytes(f.LedgerPath).SequenceEqual(before) && movie.DateCreated == acquired && movie.Writes == 1,
+        "Failed new acquisition save neither alters metadata nor loses pending absence or old journal");
+    f.Restart();
+    await f.Event(movie);
+    var state = f.Store.Load();
+    Check(state.Records.Single().Value.FirstAddedUtc == acquired && state.Records.Single().Value.Deletion is null
+        && state.Writes.Single().Value.ManualOverride && movie.Writes == 1,
+        "Retry after restart commits the new date and retires the previous journal");
+}));
+tests.Add(("An ambiguous late disappearance cannot reuse an expired whole-entry deletion", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29904", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    var request = new ArrDeletion("MovieDelete", true, new(29904, folder, Id: 7));
+    Check(await f.Service.RequestDeletionAsync(request, default) == 1, "Initial whole-entry deletion is recorded");
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    // No reliable confirmation occurred during the request window. The directory could
+    // have survived a failed deletion and subsequently disappeared for an unrelated reason.
+    await f.Service.ReconcileAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion is null, "Unconfirmed stale intent expires");
+    Check(await f.Service.RequestDeletionAsync(request, default) == 0, "A deleted Arr database entry cannot be treated as a fresh request");
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.ConfirmRemovalAsync(default);
+    f.Clock.Advance(TimeSpan.FromHours(3)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var returned = f.Movie("29904", f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+    await f.Event(returned);
+    Check(returned.DateCreated == old, "Unverified late disappearance preserves history");
+}));
+tests.Add(("A confirmed absence does not reset dates while another protected root is unavailable", async () =>
+{
+    using var f = new Fixture();
+    var secondRoot = Directory.CreateDirectory(Path.Combine(f.Root, "second-library")).FullName;
+    Directory.CreateDirectory(Path.Combine(secondRoot, "sentinel"));
+    f.LibraryRoots.Add(secondRoot);
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29905", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29905, folder, Id: 1)), default);
+    Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is not null, "Absence confirmed with all roots healthy");
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    Directory.Move(secondRoot, secondRoot + "-offline");
+    Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var returned = f.Movie("29905", f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+    await f.Event(returned);
+    Check(returned.DateCreated == old && f.Store.Load().Records.Single().Value.Deletion is null,
+        "A return during uncertain storage conservatively preserves history and consumes the marker");
+    Directory.Move(secondRoot + "-offline", secondRoot);
+    await f.Service.ReconcileAsync(default);
+    Check(returned.DateCreated == old, "Recovery does not retroactively reset dates");
+}));
+tests.Add(("Secondary-only metadata does not imply a matching whole-entry Arr identity", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie(null, old); movie.Path = path;
+    movie.SetProviderId(MetadataProvider.Imdb, "tt0123456");
+    await f.Service.InitializeAsync(default);
+    Check(await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29906, folder, "tt0123456", 1)), default) == 0,
+        "Optional Arr reset requires the primary provider ID; normal preservation supports IMDb alone");
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    f.Clock.Advance(TimeSpan.FromHours(3)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var returned = f.Movie(null, f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+    returned.SetProviderId(MetadataProvider.Imdb, "tt0123456");
+    await f.Event(returned);
+    Check(returned.DateCreated == old, "Secondary-only records preserve dates without an unambiguous primary Arr match");
+}));
+tests.Add(("A first absence observation after request expiry is not proof of timely deletion", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29907", old); movie.Path = path; await f.Service.InitializeAsync(default);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29907, folder, Id: 1)), default);
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.ConfirmRemovalAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion is null,
+        "An expired request must not confirm a later ambiguous disappearance");
+    f.Clock.Advance(TimeSpan.FromHours(3)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var returned = f.Movie("29907", f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+    await f.Event(returned);
+    Check(returned.DateCreated == old, "Late unverified removal conservatively preserves dates");
+}));
+tests.Add(("Scoped webhook credential is disabled by default, checked before ledger writes, and revocable", async () =>
+{
+    using var f = new Fixture();
+    var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+    var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+    var auth = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("first-added:" + token));
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var movie = f.Movie("29908", old); movie.Path = Path.Combine(folder, "movie.mkv");
+    File.WriteAllText(movie.Path, "test");
+    await f.Service.InitializeAsync(default);
+    var request = new ArrDeletion("MovieDelete", true, new(29908, folder, Id: 1));
+    var before = File.ReadAllBytes(f.LedgerPath);
+    var controller = new ArrDeletionController(f.Service) { ControllerContext = new() { HttpContext = new DefaultHttpContext() } };
+    controller.Request.Headers.Authorization = auth;
+    Check((await controller.Notify(request, default)).Result is UnauthorizedResult, "Default configuration rejects callback");
+    f.Config.ArrWebhookTokenHash = hash;
+    foreach (var invalid in new[] { "", "Basic invalid", "Bearer " + token,
+        "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("admin:" + token)),
+        "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("first-added:" + new string('0', 64))) })
+    {
+        controller.Request.Headers.Authorization = invalid;
+        Check((await controller.Notify(request, default)).Result is UnauthorizedResult, "Invalid credential rejected");
+    }
+    controller.Request.Headers.Authorization = new Microsoft.Extensions.Primitives.StringValues(new[] {auth, auth});
+    Check((await controller.Notify(request, default)).Result is UnauthorizedResult, "Duplicate authorization header rejected");
+    Check(File.ReadAllBytes(f.LedgerPath).SequenceEqual(before), "Unauthorized callbacks cannot mutate ledger");
+    controller.Request.Headers.Authorization = auth;
+    Check((await controller.Notify(new("Test", false), default)).Result is OkObjectResult { Value: 0 }, "Native Test is a no-op");
+    Check((await controller.Notify(request, default)).Result is OkObjectResult { Value: 1 }, "Scoped token authorizes only notification");
+    f.Config.ArrWebhookTokenHash = "";
+    Check((await controller.Notify(request, default)).Result is UnauthorizedResult, "Clearing hash revokes credential");
+}));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");
 
@@ -984,8 +1403,14 @@ public sealed class Fixture : IDisposable
     public FirstAddedService Service { get; private set; }
     public EventHandler<ItemChangeEventArgs>? Added;
     public EventHandler<ItemChangeEventArgs>? Updated;
+    public EventHandler<ItemChangeEventArgs>? Removed;
+    public string MediaRoot => Path.Combine(Root, "media");
+    public TestClock Clock { get; } = new();
+    public List<string> LibraryRoots { get; } = new();
     public Fixture()
     {
+        Directory.CreateDirectory(Path.Combine(MediaRoot, "other-title"));
+        LibraryRoots.Add(MediaRoot);
         Config.LibraryIds.Add(Folder.Id.ToString("N"));
         Library = Stub<ILibraryManager>.Create((m, a) =>
         {
@@ -994,11 +1419,14 @@ public sealed class Fixture : IDisposable
                 case "GetItemList":
                     var query = (InternalItemsQuery)a![0]!;
                     if (query.AncestorIds is { Length: > 0 })
-                        return Items.OfType<Episode>().Where(e => query.AncestorIds.Contains(e.SeriesId) && !e.IsVirtualItem)
-                            .OrderByDescending(e => e.DateCreated).Cast<BaseItem>().ToList();
+                        return Items.OfType<Episode>().Where(e => query.AncestorIds.Contains(e.SeriesId) && e.IsVirtualItem == query.IsVirtualItem)
+                            .OrderByDescending(e => query.OrderBy.FirstOrDefault().Item1 == ItemSortBy.DateCreated ? e.DateCreated : default).Cast<BaseItem>().ToList();
                     return Items.Where(i => i is MediaBrowser.Controller.Entities.Movies.Movie or MediaBrowser.Controller.Entities.TV.Episode)
                         .Where(i => query.IsVirtualItem is not { } virtualItem || i.IsVirtualItem == virtualItem).ToList();
                 case "GetItemById": return Items.FirstOrDefault(i => i.Id == (Guid)a![0]!);
+                case "GetVirtualFolders": return new List<VirtualFolderInfo> {
+                    new() { ItemId = Folder.Id.ToString("N"), Locations = LibraryRoots.ToArray() }
+                };
                 case "GetCollectionFolders":
                     var item = (BaseItem)a![0]!;
                     return new List<Folder> { _folders.TryGetValue(item.Id, out var folder) ? folder : Folder };
@@ -1006,20 +1434,22 @@ public sealed class Fixture : IDisposable
                 case "remove_ItemAdded": Added -= (EventHandler<ItemChangeEventArgs>)a![0]!; return null;
                 case "add_ItemUpdated": Updated += (EventHandler<ItemChangeEventArgs>)a![0]!; return null;
                 case "remove_ItemUpdated": Updated -= (EventHandler<ItemChangeEventArgs>)a![0]!; return null;
+                case "add_ItemRemoved": Removed += (EventHandler<ItemChangeEventArgs>)a![0]!; return null;
+                case "remove_ItemRemoved": Removed -= (EventHandler<ItemChangeEventArgs>)a![0]!; return null;
                 default: return null;
             }
         });
         var paths = Stub<IApplicationPaths>.Create((m, a) => m.Name.StartsWith("get_") ? Root : null);
-        Store = new(new LedgerStore(paths)); Service = new(Library, Store, () => Config);
+        Store = new(new LedgerStore(paths)); Service = new(Library, Store, () => Config, Clock);
     }
-    public void Restart() => Service = new(Library, Store, () => Config);
+    public void Restart() => Service = new(Library, Store, () => Config, Clock);
     public void MoveTo(BaseItem item, Folder folder) => _folders[item.Id] = folder;
     public TestMovie Movie(string? provider, DateTime date)
     {
         var item = new TestMovie { Id = Guid.NewGuid(), Name = "Example movie", Path = "/media/movie.mkv", DateCreated = date };
         if (provider is not null) item.SetProviderId(MetadataProvider.Tmdb, provider); Items.Add(item); return item;
     }
-    public Series Series(string provider)
+    public TestSeries Series(string provider)
     {
         var item = new TestSeries { Id = Guid.NewGuid(), Name = "Example series" };
         item.SetProviderId(MetadataProvider.Tvdb, provider); Items.Add(item); return item;
@@ -1071,7 +1501,21 @@ public sealed class TestEpisode : Episode
     public override Task UpdateToRepositoryAsync(ItemUpdateType reason, CancellationToken ct)
     { ct.ThrowIfCancellationRequested(); Writes++; return Task.CompletedTask; }
 }
+
+public sealed class TestClock : TimeProvider
+{
+    private DateTimeOffset _now = new(2026, 10, 2, 0, 0, 0, TimeSpan.Zero);
+    public override DateTimeOffset GetUtcNow() => _now;
+    public void Advance(TimeSpan duration) => _now += duration;
+}
 public sealed class TestSeries : Series
 {
-    public override Task UpdateToRepositoryAsync(ItemUpdateType reason, CancellationToken ct) => Task.CompletedTask;
+    public bool FailNextWrite { get; set; }
+    public List<DateTime?> SavedDates { get; } = new();
+    public override Task UpdateToRepositoryAsync(ItemUpdateType reason, CancellationToken ct)
+    {
+        if (FailNextWrite) { FailNextWrite = false; throw new IOException("Simulated series write failure"); }
+        SavedDates.Add(DateLastMediaAdded);
+        return Task.CompletedTask;
+    }
 }
